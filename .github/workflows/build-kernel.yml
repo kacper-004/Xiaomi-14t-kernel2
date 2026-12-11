@@ -1,0 +1,59 @@
+name: build-kernel-14t
+on:
+  workflow_dispatch:
+    inputs:
+      ack_branch:
+        description: "Galaz ACK (np. android14-6.1 albo android14-6.1-2025-09)"
+        default: "android14-6.1"
+      tweaks:
+        description: "Dodaj tweaki (BBR, IP_SET): true/false"
+        default: "false"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4          # tu jest plik stock_config
+
+      - name: Narzedzia
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-17 lld-17 llvm-17 bc bison flex libssl-dev libelf-dev ccache
+
+      - name: Pobierz ACK
+        run: |
+          git clone --depth=1 -b "${{ inputs.ack_branch }}" \
+            https://github.com/aosp-mirror/kernel_common.git kernel
+          head -6 kernel/Makefile
+
+      - name: Config (stockowy + bez LTO)
+        working-directory: kernel
+        run: |
+          mkdir -p out
+          cp ../stock_config out/.config
+          # Stock ma juz LTO_NONE. Poniższe 3 zmiany sa potrzebne, zeby stockowe moduly sie zaladowaly:
+          #  - TRIM_UNUSED_KSYMS off: nie mamy listy symboli Google, wiec eksportujemy wszystko
+          #  - MODULE_SIG_PROTECT/MODULE_SIG off: nasz klucz nie pasuje do podpisow stockowych modulow
+          scripts/config --file out/.config -d TRIM_UNUSED_KSYMS -d MODULE_SIG_PROTECT \
+            -d MODULE_SIG -d MODULE_SIG_ALL -u UNUSED_KSYMS_WHITELIST
+          make O=out ARCH=arm64 LLVM=-17 olddefconfig
+          if [ "${{ inputs.tweaks }}" = "true" ]; then
+            # MGLRU, DAMON, kyber i fq stock juz ma. Dodajemy tylko to, czego brak:
+            scripts/config --file out/.config -e TCP_CONG_BBR --set-str DEFAULT_TCP_CONG bbr \
+              -e IP_SET -e IP_SET_HASH_IP -e IP_SET_HASH_NET
+          fi
+          make O=out ARCH=arm64 LLVM=-17 olddefconfig
+
+      - name: Build
+        working-directory: kernel
+        run: |
+          make O=out ARCH=arm64 LLVM=-17 -j$(nproc) Image
+          ls -lh out/arch/arm64/boot/Image
+          grep -a "Linux version" out/arch/arm64/boot/Image | head -1 || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Image-14t
+          path: |
+            kernel/out/arch/arm64/boot/Image
+            kernel/out/.config
